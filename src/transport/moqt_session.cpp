@@ -12731,6 +12731,24 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
         std::vector<std::uint8_t> pending;
     };
     std::vector<MediaFetchWriter> media_fetches;
+    // A FETCH still open when this publish ends, on any path, is reset with
+    // SESSION_CLOSED (draft 18 section 3.3.3) on both of its streams, so the
+    // subscriber does not wait for Objects that will not come.
+    struct MediaFetchCloser {
+        PublisherTransport& transport;
+        std::vector<MediaFetchWriter>& writers;
+        ~MediaFetchCloser() {
+            constexpr std::uint64_t kSessionClosed = 0x3;
+            for (const MediaFetchWriter& writer : writers) {
+                try {
+                    static_cast<void>(transport.reset_stream(writer.data_stream_id, kSessionClosed));
+                    static_cast<void>(transport.reset_stream(writer.request_stream_id, kSessionClosed));
+                } catch (...) {
+                    // A destructor must not throw; the session is ending anyway.
+                }
+            }
+        }
+    } media_fetch_closer{transport_, media_fetches};
     std::set<std::pair<std::vector<std::string>, std::string>> established_subscription_tracks;
     std::vector<std::vector<std::string>> established_namespace_prefixes;
     DiscoveryRequests discovery_requests;

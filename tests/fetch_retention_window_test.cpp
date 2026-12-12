@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -170,6 +172,87 @@ int main() {
                      "a Group joined after its Object 0 is not kept, nor are the Groups before it");
         window.retain("video", object(5, 0, 10), t0);
         ok &= expect(same(window.oldest("video"), 5, 0), "the next Group is kept");
+    }
+
+    // Byte cap with three tracks at different rates and sizes, seeded: after
+    // every Object the total stays under the cap and matches the kept
+    // payloads, and each track's kept Groups are consecutive and whole (Object
+    // IDs from 0 without a gap).
+    {
+        constexpr std::size_t kCap = 20000;
+        FetchRetentionWindow window(FetchRetention{.groups = 100, .max_bytes = kCap});
+        const std::vector<std::string> tracks{"video", "audio", "text"};
+        std::vector<std::uint64_t> group(3, 0), next_id(3, 0);
+        std::mt19937 rng(190);
+        bool bounded = true, accounted = true, contiguous = true;
+        std::uint64_t evicting_steps = 0;
+        for (int step = 0; step < 4000; ++step) {
+            // video: frequent, large; audio: frequent, small; text: rare, small.
+            const std::size_t t = rng() % 10 < 5 ? 0 : (rng() % 10 < 8 ? 1 : 2);
+            const std::size_t size = t == 0 ? 200 + rng() % 1800 : (t == 1 ? 50 + rng() % 150 : 10 + rng() % 40);
+            if (next_id[t] >= (t == 0 ? 8u : 4u)) {
+                ++group[t];
+                next_id[t] = 0;
+            }
+            const std::size_t before = window.bytes();
+            window.retain(tracks[t], object(group[t], next_id[t]++, size), t0 + milliseconds(step));
+            if (window.bytes() < before + size) ++evicting_steps;
+            bounded &= window.bytes() <= kCap;
+            std::size_t kept = 0;
+            for (const std::string& name : tracks) {
+                const auto oldest = window.oldest(name);
+                const auto largest = window.largest(name);
+                if (!oldest || !largest) continue;
+                std::optional<RetainedLocation> prior;
+                for (const RetainedLocation at :
+                     window.locations(name, {oldest->group_id, 0}, {largest->group_id + 1, 0})) {
+                    const RetainedObject* kept_object = window.find(name, at);
+                    kept += kept_object != nullptr ? kept_object->payload.size() : 0;
+                    const bool follows = !prior ? at.object_id == 0
+                                                : (at.group_id == prior->group_id
+                                                       ? at.object_id == prior->object_id + 1
+                                                       : at.group_id == prior->group_id + 1 && at.object_id == 0);
+                    contiguous &= follows;
+                    prior = at;
+                }
+            }
+            accounted &= kept == window.bytes();
+        }
+        ok &= expect(evicting_steps > 100, "3 tracks: the cap evicts (" + std::to_string(evicting_steps) + " steps)");
+        ok &= expect(bounded, "3 tracks: the total never exceeds the cap");
+        ok &= expect(accounted, "3 tracks: the total equals the kept payloads after every Object");
+        ok &= expect(contiguous, "3 tracks: each track's kept Groups are consecutive and whole");
+    }
+
+    // Integer limits: a max_bytes of SIZE_MAX, a duration of milliseconds::max(),
+    // and IDs past the varint range.
+    {
+        FetchRetentionWindow unbounded(FetchRetention{.groups = 4, .max_bytes = std::numeric_limits<std::size_t>::max()});
+        for (std::uint64_t g = 0; g < 3; ++g) unbounded.retain("video", object(g, 0, 1000), t0);
+        ok &= expect(unbounded.bytes() == 3000 && same(unbounded.oldest("video"), 0, 0),
+                     "max_bytes SIZE_MAX: nothing is evicted and the total does not wrap");
+
+        FetchRetentionWindow forever(FetchRetention{.duration = milliseconds::max()});
+        forever.retain("video", object(0, 0, 10), t0);
+        forever.retain("video", object(1, 0, 10), t0 + std::chrono::seconds(1));
+        forever.expire(t0 + std::chrono::hours(24 * 365));
+        ok &= expect(same(forever.oldest("video"), 0, 0), "duration milliseconds::max(): a Group a year old is kept");
+
+        constexpr std::uint64_t kMaxVarint = (std::uint64_t{1} << 62) - 1;
+        FetchRetentionWindow ids(FetchRetention{.groups = 4});
+        ids.retain("video", object(5, 0, 10), t0);
+        ids.retain("video", object(5, kMaxVarint - 1, 10), t0);
+        ok &= expect(same(ids.largest("video"), 5, kMaxVarint - 1), "an Object ID of 2^62 - 2 is kept (ID + 1 encodes)");
+        ids.retain("video", object(6, 0, 10), t0);
+        ids.retain("video", object(6, kMaxVarint, 10), t0);
+        ok &= expect(!ids.largest("video"),
+                     "an Object ID of 2^62 - 1 drops its Group and the older ones, since ID + 1 cannot be encoded");
+        ids.retain("video", object(kMaxVarint - 1, 0, 10), t0);
+        ok &= expect(same(ids.largest("video"), kMaxVarint - 1, 0), "a Group ID of 2^62 - 2 is kept");
+        ids.retain("video", object(kMaxVarint, 0, 10), t0);
+        ids.retain("audio", object(std::numeric_limits<std::uint64_t>::max(), 0, 10), t0);
+        ok &= expect(same(ids.largest("video"), kMaxVarint - 1, 0) && !ids.largest("audio"),
+                     "a Group ID of 2^62 - 1 or more is not kept");
     }
 
     // FETCH ranges resolved against the window.

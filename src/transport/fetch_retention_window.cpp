@@ -3,6 +3,14 @@
 #include <algorithm>
 #include <utility>
 
+namespace {
+
+// The largest Group or Object ID the window keeps: one less than the largest
+// varint (2^62 - 1), so that a FETCH_OK End of ID + 1 can still be encoded.
+constexpr std::uint64_t kMaxRetainedId = (std::uint64_t{1} << 62) - 2;
+
+}  // namespace
+
 namespace openmoq::publisher::transport {
 
 FetchRetentionWindow::FetchRetentionWindow(FetchRetention config) : config_(config) {}
@@ -33,7 +41,12 @@ void FetchRetentionWindow::retain(const std::string& track_name,
     Track& track = tracks_[track_name];
     if (track.has_current && object.group_id < track.current_group) return;
     if (track.incomplete_group == object.group_id) return;
+    if (object.group_id > kMaxRetainedId) return;
     advance(track, object.group_id, now);
+    if (object.object_id > kMaxRetainedId) {
+        drop_through(track, object.group_id);
+        return;
+    }
 
     if (find(track_name, RetainedLocation{object.group_id, object.object_id}) != nullptr) return;
     // A Group whose first kept Object is not Object 0 was joined in the
@@ -47,7 +60,8 @@ void FetchRetentionWindow::retain(const std::string& track_name,
         drop_through(track, object.group_id);
         return;
     }
-    while (bytes_ + size > config_.max_bytes) {
+    // bytes_ never exceeds max_bytes, so the difference cannot wrap.
+    while (size > config_.max_bytes - bytes_) {
         if (!evict_oldest()) break;
     }
     // The bound may have evicted the Object's own Group, which then has a hole.
@@ -75,7 +89,13 @@ void FetchRetentionWindow::expire(Clock::time_point now) {
     for (auto& [name, track] : tracks_) {
         while (!track.groups.empty()) {
             const auto oldest = track.groups.begin();
-            if (!oldest->second.completed || now - *oldest->second.completed < config_.duration) break;
+            // In milliseconds, so that a very long duration cannot overflow the
+            // conversion to the clock's units.
+            if (!oldest->second.completed ||
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - *oldest->second.completed) <
+                    config_.duration) {
+                break;
+            }
             evict_group(track, oldest);
         }
     }
