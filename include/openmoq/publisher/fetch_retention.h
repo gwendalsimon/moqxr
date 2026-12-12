@@ -19,7 +19,9 @@ struct FetchRetention {
     // Keep the last `groups` complete Groups of each media track, besides the
     // Group being published.
     std::size_t groups = 0;
-    // Or keep each media track's Groups that started less than `duration` ago.
+    // Or keep each media track's Groups that completed (the track's next Group
+    // started) less than `duration` ago, so that a 2 s window still serves a
+    // 2 s Group once the next one has started.
     std::chrono::milliseconds duration{0};
     // The most bytes of Object payload that the session keeps across all its
     // media tracks. When a new Object would exceed it, the oldest Groups go
