@@ -34,8 +34,8 @@ struct RetainedLocation {
 
 // The recent media Objects of a publisher session, per track, within the
 // window that FetchRetention sets. Whole Groups enter and leave it: a Group
-// is served only if the window holds every Object of it that was sent so
-// far, so a FETCH never sees a Group with a hole. A track's kept Groups are
+// is served only if the window holds every Object of it that the source
+// produced so far, so a FETCH never sees a Group with a hole. A track's kept Groups are
 // also contiguous: a Group that cannot be served takes every older Group of
 // its track with it, since a FETCH that leaves a Group out tells the
 // subscriber that its Objects do not exist (draft 18 section 10.12.3).
@@ -65,10 +65,6 @@ public:
     void retain(const std::string& track,
                 RetainedObject object,
                 Clock::time_point now);
-    // Records that an Object of `group` was not sent (skipped or dropped):
-    // the Group can no longer be served, so neither it nor the rest of it is
-    // kept.
-    void abandon_group(const std::string& track, std::uint64_t group, Clock::time_point now);
     // Evicts the Groups that the duration no longer covers. Call it as time
     // passes even when no Object arrives.
     void expire(Clock::time_point now);

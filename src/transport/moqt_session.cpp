@@ -14208,26 +14208,35 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
             }
             continue;
         }
+        // Every media Object the source produces is kept for FETCH, whether
+        // or not it goes out live: a relay that lost one, or a subscriber
+        // that joins late, fetches it from here.
+        if (fetch_window.enabled()) {
+            fetch_window.retain(next->track_name,
+                                RetainedObject{
+                                    .group_id = static_cast<std::uint64_t>(next->group_id),
+                                    .subgroup_id = next->subgroup_id,
+                                    .object_id = static_cast<std::uint64_t>(next->object_id),
+                                    .publisher_priority = track_properties_.effective(next->track_name),
+                                    .properties = next->properties,
+                                    .payload = next->payload,
+                                },
+                                now_function_());
+        }
         if (auto_forward_ && !live_object_catalog_sent) {
             if (loc_tracks.contains(next->track_name)) loc_waiting_for_group.insert(next->track_name);
             counters_->record_skipped(next->track_name, SkipReason::kNoSubscription);
-
-            fetch_window.abandon_group(next->track_name, next->group_id, now_function_());
             continue;
         }
         if (auto_forward_ && uses_request_streams(draft_version) &&
             !subscribed_tracks.contains(next->track_name)) {
             if (loc_tracks.contains(next->track_name)) loc_waiting_for_group.insert(next->track_name);
             counters_->record_skipped(next->track_name, SkipReason::kNoSubscription);
-
-            fetch_window.abandon_group(next->track_name, next->group_id, now_function_());
             continue;
         }
         if (!auto_forward_ && !subscribed_tracks.contains(next->track_name)) {
             if (loc_tracks.contains(next->track_name)) loc_waiting_for_group.insert(next->track_name);
             counters_->record_skipped(next->track_name, SkipReason::kNoSubscription);
-
-            fetch_window.abandon_group(next->track_name, next->group_id, now_function_());
             continue;
         }
 
@@ -14236,8 +14245,6 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
                 const auto delivered = last_group_id_by_track.find(next->track_name);
                 if (loc_waiting_for_group.contains(next->track_name) || delivered == last_group_id_by_track.end() || delivered->second != next->group_id) {
                     counters_->record_skipped(next->track_name, SkipReason::kOther);
-
-                    fetch_window.abandon_group(next->track_name, next->group_id, now_function_());
                     continue;
                 }
             }
@@ -14318,8 +14325,6 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
                     : nullptr)) {
             if (loc_tracks.contains(next->track_name)) loc_waiting_for_group.insert(next->track_name);
             counters_->record_skipped(next->track_name, SkipReason::kFiltered);
-
-            fetch_window.abandon_group(next->track_name, next->group_id, now_function_());
             continue;
         }
         const std::uint64_t send_seq = next_send_seq();
@@ -14380,8 +14385,6 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
         if (!object_published) {
             if (loc_tracks.contains(next->track_name)) loc_waiting_for_group.insert(next->track_name);
             counters_->record_skipped(next->track_name, sender.last_skip_reason());
-
-            fetch_window.abandon_group(next->track_name, next->group_id, now_function_());
             continue;
         }
         record_published_object(next->track_name,
@@ -14389,18 +14392,7 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
                                 static_cast<std::uint64_t>(next->object_id),
                                 next->payload.size());
         last_group_id_by_track[next->track_name] = static_cast<std::uint64_t>(next->group_id);
-        if (fetch_window.enabled()) {
-            fetch_window.retain(next->track_name,
-                                RetainedObject{
-                                    .group_id = static_cast<std::uint64_t>(next->group_id),
-                                    .subgroup_id = next->subgroup_id,
-                                    .object_id = static_cast<std::uint64_t>(next->object_id),
-                                    .publisher_priority = track_properties_.effective(next->track_name),
-                                    .properties = std::move(next->properties),
-                                    .payload = std::move(next->payload),
-                                },
-                                now_function_());
-        }
+
         if (stop_requested_.load(std::memory_order_acquire)) {
             break;
         }
