@@ -63,16 +63,6 @@ void FetchRetentionWindow::retain(const std::string& track_name,
     bytes_ += size;
 }
 
-void FetchRetentionWindow::abandon_group(const std::string& track_name,
-                                         std::uint64_t group_id,
-                                         Clock::time_point now) {
-    if (!enabled()) return;
-    Track& track = tracks_[track_name];
-    if (track.has_current && group_id < track.current_group) return;
-    advance(track, group_id, now);
-    drop_through(track, group_id);
-}
-
 void FetchRetentionWindow::drop_through(Track& track, std::uint64_t group_id) {
     while (!track.groups.empty() && track.groups.begin()->first <= group_id) {
         evict_group(track, track.groups.begin());

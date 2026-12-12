@@ -4391,12 +4391,20 @@ int main() {
         const auto run = [&](Run& result, FetchRetention retention,
                              std::map<std::uint64_t, std::vector<std::uint8_t>> requests,
                              std::size_t groups_before_requests = 4, std::size_t total_groups = 4,
-                             std::function<void(std::size_t)> on_poll = {}) {
+                             std::function<void(std::size_t)> on_poll = {},
+                             // The relay's SUBSCRIBE on stream 1 before any Object: a
+                             // plain one by default, none when empty.
+                             std::optional<std::vector<std::uint8_t>> first_subscribe = std::nullopt) {
             MockTransport& transport = result.transport;
             transport.reads[3].push_back(encode_server_setup_message({.draft = draft, .max_request_id = 100}));
             transport.reads[0].push_back(encode_publish_namespace_ok_message(draft, 0));
-            transport.reads[1].push_back(encode_subscribe_message(1, kTestTrackNamespace, "video", 1, draft));
-            transport.keep_open_streams.insert(1);
+            if (!first_subscribe) {
+                first_subscribe = encode_subscribe_message(1, kTestTrackNamespace, "video", 1, draft);
+            }
+            if (!first_subscribe->empty()) {
+                transport.reads[1].push_back(*first_subscribe);
+                transport.keep_open_streams.insert(1);
+            }
             std::size_t produced = 0;
             std::size_t polls = 0;
             LiveObjectSource source{
@@ -4423,6 +4431,9 @@ int main() {
             MoqtSession session(transport, std::string(kTestTrackNamespace), false, false, false,
                                 std::chrono::seconds(1));
             session.set_fetch_retention(retention);
+            // As moq2ts does for a live source: with no subscriber yet, the
+            // loop drains the source instead of waiting.
+            session.set_await_subscriber_indefinitely(first_subscribe->empty());
             result.status = session.connect(endpoint, tls);
             if (result.status.ok) result.status = session.publish_live_objects(source, draft);
         };
@@ -4534,6 +4545,51 @@ int main() {
             ok &= expect(result.status.ok && fetch_ok_on(result.transport, 25, 3, 3) && stream && fin &&
                              bytes == expected_stream(13, {{2, 0}, {2, 1}, {2, 2}, {3, 0}, {3, 1}, {3, 2}}),
                          "Joining FETCH on media (relative, 1 Group) serves {2,0} to the Joining Location {3,2}");
+        }
+        {
+            // Joining FETCH on the relay's first SUBSCRIBE, which arrives once
+            // Groups 0 to 3 are out: the window holds them although no one
+            // was subscribed, so the FETCH serves {2,0} to the Joining
+            // Location {3,2}.
+            Run result;
+            run(result, FetchRetention{.groups = 2}, {}, 4, 4, [&](std::size_t polls) {
+                if (polls != 25) return;
+                MockTransport& transport = result.transport;
+                transport.reads[1].push_back(encode_subscribe_message(1, kTestTrackNamespace, "video", 1, draft));
+                transport.reads[5].push_back(framed(0x16, {3, 0x2, 1, 1, 0}));
+                transport.keep_open_streams.insert(1);
+                transport.keep_open_streams.insert(5);
+            }, std::vector<std::uint8_t>{});
+            const auto [stream, bytes, fin, lowest] = fetch_stream(result.transport, 3);
+            static_cast<void>(lowest);
+            ok &= expect(result.status.ok && fetch_ok_on(result.transport, 5, 3, 3) && stream && fin &&
+                             bytes == expected_stream(3, {{2, 0}, {2, 1}, {2, 2}, {3, 0}, {3, 1}, {3, 2}}),
+                         "Joining FETCH on the first SUBSCRIBE serves the Objects sent before it");
+        }
+        {
+            // A budget skip: the transport has no room for Object {2,1}
+            // until its 50 ms delivery timeout passes, so the live loop skips
+            // it and resets its subgroup. The window still holds Groups 2 and
+            // 3 whole, and a FETCH serves {2,1}.
+            Run result;
+            result.transport.on_try_write_object = [&](MockTransport&, const MockTransport::ObjectWriteEvent& event) {
+                const bool fetch_write = event.options.transport_priority == 255;
+                const bool object_2_1 = event.bytes.size() >= 2 && event.bytes[event.bytes.size() - 2] == 'c' &&
+                                        event.bytes.back() == '1';
+                return ObjectWriteResult{!fetch_write && object_2_1 ? ObjectWriteDisposition::kWouldBlock
+                                                                    : ObjectWriteDisposition::kAccepted,
+                                         {}};
+            };
+            run(result, FetchRetention{.groups = 2}, {{5, standalone_fetch(3, {2, 0, 3, 0})}}, 4, 4, {},
+                encode_subscribe_message(1, kTestTrackNamespace, "video", 1, draft, 50));
+            ok &= expect(std::any_of(result.transport.reset_calls.begin(), result.transport.reset_calls.end(),
+                                     [](const auto& call) { return call.second == 0x2; }),
+                         "budget skip: the live subgroup of {2,1} is reset with DELIVERY_TIMEOUT");
+            const auto [stream, bytes, fin, lowest] = fetch_stream(result.transport, 3);
+            static_cast<void>(lowest);
+            ok &= expect(result.status.ok && fetch_ok_on(result.transport, 5, 3, 3) && stream && fin &&
+                             bytes == expected_stream(3, {{2, 0}, {2, 1}, {2, 2}, {3, 0}, {3, 1}, {3, 2}}),
+                         "budget skip: the window survives it and FETCH serves the skipped Object {2,1}");
         }
         {
             // The same Joining FETCH on a subscription in Forward State 0 gets

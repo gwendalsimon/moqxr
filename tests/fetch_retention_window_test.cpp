@@ -155,24 +155,21 @@ int main() {
         ok &= expect(window.bytes() == 0 && !window.largest("video"), "drop_track frees the track's bytes");
     }
 
-    // A Group that cannot be served takes the older Groups of its track with
-    // it, so that the kept Groups stay contiguous; the next Group is kept.
+    // A Group whose Object 0 the window never saw cannot be served: it takes
+    // the older Groups of its track with it, so that the kept Groups stay
+    // contiguous, and the next Group is kept.
     {
         FetchRetentionWindow window(FetchRetention{.groups = 8});
         for (std::uint64_t group = 0; group < 3; ++group) {
             for (std::uint64_t id = 0; id < 2; ++id) window.retain("video", object(group, id, 10), t0);
         }
         window.retain("audio", object(2, 0, 10), t0);
-        window.abandon_group("video", 2, t0);
-        window.retain("video", object(2, 1, 10), t0);
+        window.retain("video", object(4, 1, 10), t0);
+        window.retain("video", object(4, 2, 10), t0);
         ok &= expect(!window.largest("video") && same(window.largest("audio"), 2, 0),
-                     "abandon: Groups 0 to 2 of the track go, other tracks stay");
-        window.retain("video", object(3, 0, 10), t0);
-        ok &= expect(same(window.oldest("video"), 3, 0), "abandon: the next Group is kept");
-        window.retain("video", object(5, 1, 10), t0);
-        window.retain("video", object(5, 2, 10), t0);
-        ok &= expect(!window.largest("video"),
                      "a Group joined after its Object 0 is not kept, nor are the Groups before it");
+        window.retain("video", object(5, 0, 10), t0);
+        ok &= expect(same(window.oldest("video"), 5, 0), "the next Group is kept");
     }
 
     // FETCH ranges resolved against the window.
