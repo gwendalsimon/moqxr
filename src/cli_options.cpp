@@ -244,6 +244,15 @@ std::chrono::seconds parse_catalog_republish_interval(std::string_view value) {
     return std::chrono::seconds(seconds);
 }
 
+// A positive count of Groups or of milliseconds for --fetch-retention-*.
+int parse_fetch_retention(std::string_view value, std::string_view option_name) {
+    const int parsed = parse_strict_int(value, option_name);
+    if (parsed <= 0) {
+        throw std::runtime_error(std::string(option_name) + " must be greater than zero");
+    }
+    return parsed;
+}
+
 std::uint64_t parse_initial_group_id(std::string_view value) {
     if (value == "time") {
         return time_based_initial_group_id();
@@ -603,6 +612,12 @@ CliOptions parse_cli_options(int argc, char** argv) {
             initial_group_id_set = true;
         } else if (argument == "--video-alt-group") {
             options.video_alt_group = parse_video_alt_group(require_value("--video-alt-group"));
+        } else if (argument == "--fetch-retention-groups") {
+            options.fetch_retention.groups = static_cast<std::size_t>(
+                parse_fetch_retention(require_value("--fetch-retention-groups"), "--fetch-retention-groups"));
+        } else if (argument == "--fetch-retention-ms") {
+            options.fetch_retention.duration = std::chrono::milliseconds(
+                parse_fetch_retention(require_value("--fetch-retention-ms"), "--fetch-retention-ms"));
         } else if (argument == "--audio-group-frames") {
             options.audio_group_frames = parse_audio_group_frames(require_value("--audio-group-frames"));
         } else if (argument == "--publisher-priority") {
@@ -795,6 +810,20 @@ CliOptions parse_cli_options(int argc, char** argv) {
         throw std::runtime_error("--video-alt-group requires live stdin publishing (--input - with --endpoint)");
     }
 
+    // Only the LL-DASH ingest publishes through publish_live_objects, the one
+    // path that keeps media Objects for FETCH, and only on draft 18.
+    if (options.fetch_retention.enabled()) {
+        if (options.fetch_retention.groups != 0 && options.fetch_retention.duration.count() != 0) {
+            throw std::runtime_error("--fetch-retention-groups and --fetch-retention-ms cannot be combined");
+        }
+        if (!live_source_uses_dash) {
+            throw std::runtime_error("--fetch-retention-groups and --fetch-retention-ms require --live-source dash");
+        }
+        if (options.draft_version != DraftVersion::kDraft18) {
+            throw std::runtime_error("--fetch-retention-groups and --fetch-retention-ms require --draft 18");
+        }
+    }
+
     if (options.endpoint.has_value() && options.endpoint->host.empty()) {
         throw std::runtime_error("--alpn and --sni require --endpoint to be provided first");
     }
@@ -883,6 +912,7 @@ std::string build_usage(const char* argv0) {
            " [--transport raw|webtransport] [--libmoq-backend auto|picoquic|mvfst|msquic] [--draft 16|18|21|22|23] [--namespace <value>] [--forward 0|1] [--timeout <seconds>]"
            " [--publish-catalog] [--sap] [--msf-timeline] [--msf-timeline-per-track] [--coalesce-cmaf-chunks] [--stream-per-object] [--paced] [--loop] [--preannounce-tracks] [--moq-impl-id] [--dump-plan] [--print-msf-urls] [--emit-dir <dir>]"
            " [--packaging cmaf|locmaf|loc] [--msf-version 01|02] [--vod] [--catalog-republish-interval <seconds>] [--initial-group-id <N|time>] [--video-alt-group <N>] [--audio-group-frames <N>] [--drm-config <path>]"
+           " [--fetch-retention-groups <N> | --fetch-retention-ms <ms>]"
            " [--publisher-priority audio=N,video=N,catalog=N,other=N]"
            " [--endpoint host:port|moqt://host:port/path|https://host:port/path]... [--url moqt://host/path#msf:ns--track] [--alpn value] [--sni value]"
            " [--webtransport-allow-missing-reset-stream-at] [--quic-idle-timeout <ms>]"
