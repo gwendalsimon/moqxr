@@ -11,6 +11,9 @@ namespace {
 using openmoq::publisher::FetchRetention;
 using openmoq::publisher::ObjectProperty;
 using openmoq::publisher::transport::FetchRetentionWindow;
+using openmoq::publisher::transport::MediaFetchRange;
+using openmoq::publisher::transport::MediaFetchRefusal;
+using openmoq::publisher::transport::resolve_media_fetch;
 using openmoq::publisher::transport::RetainedLocation;
 using openmoq::publisher::transport::RetainedObject;
 using Clock = FetchRetentionWindow::Clock;
@@ -150,6 +153,70 @@ int main() {
                      "an Object keeps its subgroup, priority, properties, and payload");
         window.drop_track("video");
         ok &= expect(window.bytes() == 0 && !window.largest("video"), "drop_track frees the track's bytes");
+    }
+
+    // A Group that cannot be served takes the older Groups of its track with
+    // it, so that the kept Groups stay contiguous; the next Group is kept.
+    {
+        FetchRetentionWindow window(FetchRetention{.groups = 8});
+        for (std::uint64_t group = 0; group < 3; ++group) {
+            for (std::uint64_t id = 0; id < 2; ++id) window.retain("video", object(group, id, 10), t0);
+        }
+        window.retain("audio", object(2, 0, 10), t0);
+        window.abandon_group("video", 2, t0);
+        window.retain("video", object(2, 1, 10), t0);
+        ok &= expect(!window.largest("video") && same(window.largest("audio"), 2, 0),
+                     "abandon: Groups 0 to 2 of the track go, other tracks stay");
+        window.retain("video", object(3, 0, 10), t0);
+        ok &= expect(same(window.oldest("video"), 3, 0), "abandon: the next Group is kept");
+        window.retain("video", object(5, 1, 10), t0);
+        window.retain("video", object(5, 2, 10), t0);
+        ok &= expect(!window.largest("video"),
+                     "a Group joined after its Object 0 is not kept, nor are the Groups before it");
+    }
+
+    // FETCH ranges resolved against the window.
+    {
+        FetchRetentionWindow window(FetchRetention{.groups = 2});
+        for (std::uint64_t group = 0; group < 5; ++group) {
+            for (std::uint64_t id = 0; id < 3; ++id) window.retain("video", object(group, id, 10), t0);
+        }
+        const auto range = [&](RetainedLocation start, RetainedLocation end, bool descending = false) {
+            return resolve_media_fetch(window, "video", start, end, descending);
+        };
+        const auto refused = [&](RetainedLocation start, RetainedLocation end, const std::string& reason) {
+            const auto result = range(start, end);
+            const auto* refusal = std::get_if<MediaFetchRefusal>(&result);
+            return refusal != nullptr && refusal->code == 0x11 && refusal->reason == reason;
+        };
+        const auto in_window = range({2, 1}, {3, 0});
+        const auto* served = std::get_if<MediaFetchRange>(&in_window);
+        ok &= expect(served != nullptr && served->objects.size() == 5 && served->objects.front() == RetainedLocation{2, 1} &&
+                         served->end == RetainedLocation{3, 0},
+                     "in window: {2,1} to the whole Group 3 is five Objects, with the requested End {3,0}");
+        const auto gap = range({3, 5}, {3, 9});
+        const auto* none = std::get_if<MediaFetchRange>(&gap);
+        ok &= expect(none != nullptr && none->objects.empty() && none->end == RetainedLocation{3, 9},
+                     "a range in the window without an Object is answered, with no Object and its own End");
+        ok &= expect(refused({1, 2}, {3, 0}, "fetch start is outside the retention window"),
+                     "partly evicted: a start before the oldest kept Object is INVALID_RANGE");
+        const auto beyond = range({4, 1}, {9, 0});
+        const auto* clamped = std::get_if<MediaFetchRange>(&beyond);
+        ok &= expect(clamped != nullptr && clamped->objects.size() == 2 && clamped->end == RetainedLocation{4, 3},
+                     "beyond Largest: the End is clamped to the largest kept Object plus 1");
+        ok &= expect(refused({4, 3}, {9, 0}, "fetch start is past the largest object"),
+                     "a start past the largest kept Object is INVALID_RANGE");
+        ok &= expect(refused({3, 2}, {3, 1}, "fetch range is empty or inverted"), "an inverted range is INVALID_RANGE");
+        const auto descending = range({2, 0}, {4, 0}, true);
+        const auto* backwards = std::get_if<MediaFetchRange>(&descending);
+        ok &= expect(backwards != nullptr && backwards->objects.size() == 9 &&
+                         backwards->objects.front() == RetainedLocation{4, 0} &&
+                         backwards->objects[1] == RetainedLocation{4, 1} &&
+                         backwards->objects.back() == RetainedLocation{2, 2} && backwards->end == RetainedLocation{4, 3},
+                     "descending: Groups go newest first, Objects ascending within each");
+        FetchRetentionWindow empty(FetchRetention{.groups = 2});
+        const auto nothing = resolve_media_fetch(empty, "video", {0, 0}, {1, 0}, false);
+        ok &= expect(std::holds_alternative<MediaFetchRefusal>(nothing), "nothing kept: INVALID_RANGE");
     }
 
     return ok ? 0 : 1;
