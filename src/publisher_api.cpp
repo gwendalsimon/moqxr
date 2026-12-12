@@ -1044,6 +1044,7 @@ transport::TransportStatus Publisher::publish_live_objects(const LiveObjectSourc
             config_.authorization);
         active->session->set_publish_counters(counters_);
         active->session->set_catalog_republish_interval(config_.catalog_republish_interval);
+        active->session->set_fetch_retention(config_.fetch_retention);
         active->session->set_preannounce_tracks(config_.preannounce_tracks);
         active->session->set_moq_impl_id(config_.moq_impl_id);
         active->session->set_await_subscriber_indefinitely(config_.await_subscriber_indefinitely);

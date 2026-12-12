@@ -1,43 +1,50 @@
 #include "openmoq/publisher/transport/fetch_retention_window.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace openmoq::publisher::transport {
 
 FetchRetentionWindow::FetchRetentionWindow(FetchRetention config) : config_(config) {}
 
+void FetchRetentionWindow::advance(Track& track, std::uint64_t group_id, Clock::time_point now) {
+    if (track.has_current && group_id <= track.current_group) return;
+    // The track moves to a new Group: the one before it is complete.
+    if (track.has_current) {
+        const auto previous = track.groups.find(track.current_group);
+        if (previous != track.groups.end()) previous->second.completed = now;
+    }
+    track.current_group = group_id;
+    track.has_current = true;
+    track.incomplete_group.reset();
+    if (config_.groups != 0) {
+        // Keep `groups` complete Groups besides the new one.
+        while (track.groups.size() > config_.groups) {
+            evict_group(track, track.groups.begin());
+        }
+    }
+}
+
 void FetchRetentionWindow::retain(const std::string& track_name,
-                                  const RetainedObject& object,
+                                  RetainedObject object,
                                   Clock::time_point now) {
     if (!enabled()) return;
     expire(now);
     Track& track = tracks_[track_name];
     if (track.has_current && object.group_id < track.current_group) return;
     if (track.incomplete_group == object.group_id) return;
-
-    if (!track.has_current || object.group_id > track.current_group) {
-        // The track moves to a new Group: the one before it is complete.
-        if (track.has_current) {
-            const auto previous = track.groups.find(track.current_group);
-            if (previous != track.groups.end()) previous->second.completed = now;
-        }
-        track.current_group = object.group_id;
-        track.has_current = true;
-        track.incomplete_group.reset();
-        if (config_.groups != 0) {
-            // Keep `groups` complete Groups besides the new one.
-            while (track.groups.size() > config_.groups) {
-                evict_group(track, track.groups.begin());
-            }
-        }
-    }
+    advance(track, object.group_id, now);
 
     if (find(track_name, RetainedLocation{object.group_id, object.object_id}) != nullptr) return;
+    // A Group whose first kept Object is not Object 0 was joined in the
+    // middle: the Objects before it were never kept.
+    if (!track.groups.contains(object.group_id) && object.object_id != 0) {
+        drop_through(track, object.group_id);
+        return;
+    }
     const std::size_t size = object.payload.size();
     if (size > config_.max_bytes) {
-        const auto group = track.groups.find(object.group_id);
-        if (group != track.groups.end()) evict_group(track, group);
-        track.incomplete_group = object.group_id;
+        drop_through(track, object.group_id);
         return;
     }
     while (bytes_ + size > config_.max_bytes) {
@@ -51,9 +58,26 @@ void FetchRetentionWindow::retain(const std::string& track_name,
         started.started = now;
         group = track.groups.emplace(object.group_id, std::move(started)).first;
     }
-    group->second.objects.emplace(object.object_id, object);
+    group->second.objects.emplace(object.object_id, std::move(object));
     group->second.bytes += size;
     bytes_ += size;
+}
+
+void FetchRetentionWindow::abandon_group(const std::string& track_name,
+                                         std::uint64_t group_id,
+                                         Clock::time_point now) {
+    if (!enabled()) return;
+    Track& track = tracks_[track_name];
+    if (track.has_current && group_id < track.current_group) return;
+    advance(track, group_id, now);
+    drop_through(track, group_id);
+}
+
+void FetchRetentionWindow::drop_through(Track& track, std::uint64_t group_id) {
+    while (!track.groups.empty() && track.groups.begin()->first <= group_id) {
+        evict_group(track, track.groups.begin());
+    }
+    track.incomplete_group = group_id;
 }
 
 void FetchRetentionWindow::expire(Clock::time_point now) {
@@ -144,6 +168,37 @@ const RetainedObject* FetchRetentionWindow::find(const std::string& track_name, 
     if (group == track->second.groups.end()) return nullptr;
     const auto object = group->second.objects.find(at.object_id);
     return object == group->second.objects.end() ? nullptr : &object->second;
+}
+
+std::variant<MediaFetchRange, MediaFetchRefusal> resolve_media_fetch(const FetchRetentionWindow& window,
+                                                                     const std::string& track,
+                                                                     RetainedLocation start,
+                                                                     RetainedLocation end,
+                                                                     bool descending) {
+    constexpr std::uint64_t kInvalidRange = 0x11;
+    const auto largest = window.largest(track);
+    const auto oldest = window.oldest(track);
+    if (!largest || !oldest) return MediaFetchRefusal{kInvalidRange, "no objects retained for the track"};
+    const bool inverted = end.object_id == 0 ? start.group_id > end.group_id : !(start < end);
+    if (inverted) return MediaFetchRefusal{kInvalidRange, "fetch range is empty or inverted"};
+    if (*largest < start) return MediaFetchRefusal{kInvalidRange, "fetch start is past the largest object"};
+    if (start < *oldest) return MediaFetchRefusal{kInvalidRange, "fetch start is outside the retention window"};
+
+    const RetainedLocation past_largest{largest->group_id, largest->object_id + 1};
+    const bool beyond = end.object_id == 0 ? end.group_id >= largest->group_id : past_largest < end;
+    if (beyond) end = past_largest;
+    // Draft 18 section 10.12.3: FETCH_OK carries the requested End unless the
+    // range extends beyond published data. A range without an Object is
+    // answered with an empty response.
+    MediaFetchRange range;
+    range.objects = window.locations(track, start, end);
+    range.end = end;
+    if (descending) {
+        // Groups in descending order; Objects stay ascending within a Group.
+        std::stable_sort(range.objects.begin(), range.objects.end(),
+                         [](const RetainedLocation& a, const RetainedLocation& b) { return a.group_id > b.group_id; });
+    }
+    return range;
 }
 
 }  // namespace openmoq::publisher::transport

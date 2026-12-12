@@ -4331,6 +4331,298 @@ int main() {
                      "D18 standalone FETCH of a media track gets NOT_SUPPORTED");
     }
     {
+        // Draft 18 FETCH of recent media Objects from the fetch retention
+        // window (#190), on publish_live_objects(). The source publishes Groups
+        // 0 to 3 of "video" (three Objects each; Group 3 in Subgroup 2 with a
+        // Property), then the relay's requests arrive.
+        using openmoq::publisher::FetchRetention;
+        using openmoq::publisher::ObjectProperty;
+        using openmoq::publisher::transport::FetchObjectPrior;
+        using openmoq::publisher::transport::encode_fetch_header;
+        using openmoq::publisher::transport::encode_fetch_object;
+        using openmoq::publisher::transport::encode_fetch_ok_message;
+        constexpr DraftVersion draft = DraftVersion::kDraft18;
+        const auto framed = [](std::uint8_t type, const std::vector<std::uint8_t>& body) {
+            std::vector<std::uint8_t> message{type, static_cast<std::uint8_t>(body.size() >> 8),
+                                              static_cast<std::uint8_t>(body.size() & 0xff)};
+            message.insert(message.end(), body.begin(), body.end());
+            return message;
+        };
+        std::vector<std::uint8_t> ns_field{1, static_cast<std::uint8_t>(kTestTrackNamespace.size())};
+        ns_field.insert(ns_field.end(), kTestTrackNamespace.begin(), kTestTrackNamespace.end());
+        const auto standalone_fetch = [&](std::uint8_t request_id, std::vector<std::uint8_t> range) {
+            std::vector<std::uint8_t> body{request_id, 1};
+            body.insert(body.end(), ns_field.begin(), ns_field.end());
+            body.insert(body.end(), {5, 'v', 'i', 'd', 'e', 'o'});
+            body.insert(body.end(), range.begin(), range.end());
+            body.push_back(0);
+            return framed(0x16, body);
+        };
+        const std::vector<ObjectProperty> properties{ObjectProperty{.id = 2, .value = std::uint64_t{9}}};
+        const auto media_object = [&](std::size_t group, std::size_t id) {
+            LiveObject object{.track_name = "video",
+                              .group_id = group,
+                              .subgroup_id = group == 3 ? 2U : 0U,
+                              .object_id = id,
+                              .payload = {static_cast<std::uint8_t>('a' + group), static_cast<std::uint8_t>('0' + id)},
+                              .final_in_subgroup = id == 2};
+            if (group == 3) object.properties = properties;
+            return object;
+        };
+        // The bytes a FETCH stream carries for these Objects, in this order.
+        const auto expected_stream = [&](std::uint64_t request_id, const std::vector<std::pair<std::size_t, std::size_t>>& at) {
+            auto bytes = encode_fetch_header(draft, request_id);
+            std::optional<FetchObjectPrior> prior;
+            for (const auto& [group, id] : at) {
+                const LiveObject object = media_object(group, id);
+                const auto encoded = encode_fetch_object(draft, group, id, 128, object.payload, prior,
+                                                         object.subgroup_id, object.properties);
+                bytes.insert(bytes.end(), encoded.begin(), encoded.end());
+                prior = FetchObjectPrior{group, id, false};
+            }
+            return bytes;
+        };
+        struct Run {
+            MockTransport transport;
+            TransportStatus status;
+        };
+        // requests: stream ID -> request bytes, sent once all Groups are out.
+        const auto run = [&](Run& result, FetchRetention retention,
+                             std::map<std::uint64_t, std::vector<std::uint8_t>> requests,
+                             std::size_t groups_before_requests = 4, std::size_t total_groups = 4,
+                             std::function<void(std::size_t)> on_poll = {}) {
+            MockTransport& transport = result.transport;
+            transport.reads[3].push_back(encode_server_setup_message({.draft = draft, .max_request_id = 100}));
+            transport.reads[0].push_back(encode_publish_namespace_ok_message(draft, 0));
+            transport.reads[1].push_back(encode_subscribe_message(1, kTestTrackNamespace, "video", 1, draft));
+            transport.keep_open_streams.insert(1);
+            std::size_t produced = 0;
+            std::size_t polls = 0;
+            LiveObjectSource source{
+                .tracks = {LiveTrack{.track_name = "video"}},
+                .next_object = [&]() -> std::optional<LiveObject> {
+                    ++polls;
+                    if (on_poll) on_poll(polls);
+                    const std::size_t limit = polls < 40 ? groups_before_requests * 3 : total_groups * 3;
+                    if (produced == groups_before_requests * 3 && !requests.empty()) {
+                        for (auto& [stream, bytes] : requests) {
+                            transport.reads[stream].push_back(std::move(bytes));
+                            transport.keep_open_streams.insert(stream);
+                        }
+                        requests.clear();
+                    }
+                    if (produced < limit) {
+                        const std::size_t index = produced++;
+                        return media_object(index / 3, index % 3);
+                    }
+                    return std::nullopt;
+                },
+                .is_finished = [&]() { return polls > 200; },
+            };
+            MoqtSession session(transport, std::string(kTestTrackNamespace), false, false, false,
+                                std::chrono::seconds(1));
+            session.set_fetch_retention(retention);
+            result.status = session.connect(endpoint, tls);
+            if (result.status.ok) result.status = session.publish_live_objects(source, draft);
+        };
+        const auto error_on = [&](const MockTransport& transport, std::uint64_t stream) -> std::optional<std::uint64_t> {
+            for (const auto& write : transport.writes) {
+                openmoq::publisher::transport::RequestError error;
+                if (write.stream_id == stream && write.fin &&
+                    openmoq::publisher::transport::decode_request_error(write.bytes, draft, error)) {
+                    return error.error_code;
+                }
+            }
+            return std::nullopt;
+        };
+        const auto fetch_ok_on = [&](const MockTransport& transport, std::uint64_t stream, std::uint64_t group,
+                                     std::uint64_t object) {
+            const auto expected = encode_fetch_ok_message(draft, false, group, object);
+            return std::any_of(transport.writes.begin(), transport.writes.end(), [&](const auto& write) {
+                return write.stream_id == stream && write.bytes == expected;
+            });
+        };
+        // The request stream stays open while its Objects go out, then ends
+        // with a FIN (or a reset, after a cancel or an eviction).
+        const auto request_finished = [&](const MockTransport& transport, std::uint64_t stream) {
+            return std::any_of(transport.writes.begin(), transport.writes.end(), [&](const auto& write) {
+                return write.stream_id == stream && write.fin && write.bytes.empty();
+            });
+        };
+        const auto was_reset = [&](const MockTransport& transport, std::optional<std::uint64_t> stream,
+                                   std::uint64_t code) {
+            return stream && std::any_of(transport.reset_calls.begin(), transport.reset_calls.end(),
+                                         [&](const auto& call) { return call.first == *stream && call.second == code; });
+        };
+        // The FETCH stream that starts with this request's FETCH_HEADER, as
+        // written, and whether it ended with a FIN.
+        const auto fetch_stream = [&](const MockTransport& transport, std::uint64_t request_id) {
+            const auto header = encode_fetch_header(draft, request_id);
+            std::optional<std::uint64_t> stream;
+            std::vector<std::uint8_t> bytes;
+            bool fin = false;
+            bool lowest_priority = true;
+            for (const auto& write : transport.object_write_attempts) {
+                if (!stream && write.bytes.size() >= header.size() &&
+                    std::equal(header.begin(), header.end(), write.bytes.begin())) {
+                    stream = write.stream_id;
+                }
+                if (stream && write.stream_id == *stream) {
+                    bytes.insert(bytes.end(), write.bytes.begin(), write.bytes.end());
+                    fin = write.fin;
+                    lowest_priority &= write.options.transport_priority == 255;
+                }
+            }
+            return std::make_tuple(stream, bytes, fin, lowest_priority);
+        };
+
+        {
+            // Window 2 Groups (Groups 1 to 3 kept).
+            Run result;
+            run(result, FetchRetention{.groups = 2},
+                {{5, standalone_fetch(3, {2, 0, 3, 0})},
+                 {9, standalone_fetch(5, {0, 0, 3, 0})},
+                 {13, standalone_fetch(7, {5, 0, 6, 0})},
+                 {17, standalone_fetch(9, {3, 1, 9, 0})},
+                 {21, standalone_fetch(11, {2, 0, 2, 0})},
+                 {25, standalone_fetch(13, {2, 5, 2, 9})}});
+            MockTransport& transport = result.transport;
+            ok &= expect(result.status.ok, "D18 media FETCH session publishes: " + result.status.message);
+            ok &= expect(fetch_ok_on(transport, 5, 3, 3), "in window: FETCH {2,0}..{3,0} gets FETCH_OK ending at {3,3}");
+            const auto [stream, bytes, fin, lowest] = fetch_stream(transport, 3);
+            ok &= expect(stream && bytes == expected_stream(3, {{2, 0}, {2, 1}, {2, 2}, {3, 0}, {3, 1}, {3, 2}}) && fin,
+                         "in window: the FETCH stream carries Groups 2 and 3 as sent, Subgroup and Properties "
+                         "included, then a FIN");
+            ok &= expect(lowest, "the FETCH stream goes at the lowest transport priority");
+            ok &= expect(error_on(transport, 9) == std::optional<std::uint64_t>(0x11),
+                         "partly evicted: FETCH from {0,0} gets INVALID_RANGE");
+            ok &= expect(error_on(transport, 13) == std::optional<std::uint64_t>(0x11),
+                         "beyond Largest: FETCH from {5,0} gets INVALID_RANGE");
+            ok &= expect(fetch_ok_on(transport, 17, 3, 3), "an End past Largest is clamped to {3,3} in FETCH_OK");
+            ok &= expect(request_finished(transport, 5),
+                         "the request stream ends with a FIN once the FETCH stream is complete");
+            const auto [group_stream, group_bytes, group_fin, group_lowest] = fetch_stream(transport, 11);
+            static_cast<void>(group_lowest);
+            ok &= expect(fetch_ok_on(transport, 21, 2, 0) && group_stream && group_fin &&
+                             group_bytes == expected_stream(11, {{2, 0}, {2, 1}, {2, 2}}),
+                         "FETCH of the whole Group 2 gets the requested End {2,0} in FETCH_OK and Group 2");
+            const auto [empty_stream, empty_bytes, empty_fin, empty_lowest] = fetch_stream(transport, 13);
+            static_cast<void>(empty_lowest);
+            ok &= expect(fetch_ok_on(transport, 25, 2, 9) && empty_stream && empty_fin &&
+                             empty_bytes == encode_fetch_header(draft, 13) && request_finished(transport, 25),
+                         "a range in the window without an Object gets FETCH_OK and a FETCH_HEADER with a FIN");
+        }
+        {
+            // Joining FETCH on media. Draft 18 allows one subscription per
+            // track, so the relay cancels subscription 1 once Groups 0 to 3
+            // are out, subscribes again, and joins the new subscription, whose
+            // Joining Location is {3,2}.
+            Run result;
+            run(result, FetchRetention{.groups = 2}, {}, 4, 4, [&](std::size_t polls) {
+                MockTransport& transport = result.transport;
+                if (polls == 20) transport.peer_reset_errors.emplace(1, 0x1);
+                if (polls == 25) {
+                    transport.reads[21].push_back(encode_subscribe_message(11, kTestTrackNamespace, "video", 1, draft));
+                    transport.reads[25].push_back(framed(0x16, {13, 0x2, 11, 1, 0}));
+                    transport.keep_open_streams.insert(21);
+                    transport.keep_open_streams.insert(25);
+                }
+            });
+            const auto [stream, bytes, fin, lowest] = fetch_stream(result.transport, 13);
+            static_cast<void>(lowest);
+            ok &= expect(result.status.ok && fetch_ok_on(result.transport, 25, 3, 3) && stream && fin &&
+                             bytes == expected_stream(13, {{2, 0}, {2, 1}, {2, 2}, {3, 0}, {3, 1}, {3, 2}}),
+                         "Joining FETCH on media (relative, 1 Group) serves {2,0} to the Joining Location {3,2}");
+        }
+        {
+            // The same Joining FETCH on a subscription in Forward State 0 gets
+            // INVALID_RANGE (draft 18 section 10.12.2).
+            Run result;
+            run(result, FetchRetention{.groups = 2}, {}, 4, 4, [&](std::size_t polls) {
+                MockTransport& transport = result.transport;
+                if (polls == 20) transport.peer_reset_errors.emplace(1, 0x1);
+                if (polls == 25) {
+                    transport.reads[21].push_back(encode_subscribe_message(11, kTestTrackNamespace, "video", 0, draft));
+                    transport.reads[25].push_back(framed(0x16, {13, 0x2, 11, 1, 0}));
+                    transport.keep_open_streams.insert(21);
+                    transport.keep_open_streams.insert(25);
+                }
+            });
+            ok &= expect(result.status.ok && error_on(result.transport, 25) == std::optional<std::uint64_t>(0x11),
+                         "Joining FETCH on a subscription in Forward State 0 gets INVALID_RANGE");
+        }
+        {
+            // Window 0, the default: a media FETCH is declined as before.
+            Run result;
+            run(result, FetchRetention{}, {{5, standalone_fetch(3, {2, 0, 3, 0})}});
+            ok &= expect(result.status.ok && error_on(result.transport, 5) == std::optional<std::uint64_t>(0x3),
+                         "window 0: a media FETCH still gets NOT_SUPPORTED");
+        }
+        {
+            // An Object that leaves the window while its FETCH stream waits for
+            // room ends the stream with UNKNOWN_OBJECT_STATUS. The FETCH stream
+            // gets no room until the source has moved two Groups on.
+            Run result;
+            bool room = false;
+            result.transport.on_try_write_object = [&](MockTransport&, const MockTransport::ObjectWriteEvent& event) {
+                const auto header = encode_fetch_header(draft, 3);
+                const bool fetch_write = event.bytes.size() >= header.size() &&
+                                         std::equal(header.begin(), header.end(), event.bytes.begin());
+                return ObjectWriteResult{fetch_write && !room ? ObjectWriteDisposition::kWouldBlock
+                                                              : ObjectWriteDisposition::kAccepted,
+                                         {}};
+            };
+            run(result, FetchRetention{.groups = 1}, {{5, standalone_fetch(3, {0, 0, 1, 0})}}, 2, 5,
+                [&](std::size_t polls) { room = polls > 60; });
+            const auto [stream, bytes, fin, lowest] = fetch_stream(result.transport, 3);
+            static_cast<void>(bytes);
+            static_cast<void>(fin);
+            static_cast<void>(lowest);
+            ok &= expect(result.status.ok && fetch_ok_on(result.transport, 5, 1, 3) &&
+                             was_reset(result.transport, stream, 0x6) && was_reset(result.transport, 5, 0x1),
+                         "evicted while waiting: the FETCH stream is reset with UNKNOWN_OBJECT_STATUS");
+        }
+        // A cancel (draft 18 section 10.12, Fetch State Management): the
+        // subscriber stops the request stream, or the data stream, while the
+        // FETCH stream waits for room; the publisher resets both streams and
+        // writes no more of the FETCH.
+        for (const bool stop_data_stream : {false, true}) {
+            Run result;
+            const auto header = encode_fetch_header(draft, 3);
+            const auto fetch_attempts = [&]() {
+                return std::count_if(result.transport.object_write_attempts.begin(),
+                                     result.transport.object_write_attempts.end(), [&](const auto& event) {
+                                         return event.bytes.size() >= header.size() &&
+                                                std::equal(header.begin(), header.end(), event.bytes.begin());
+                                     });
+            };
+            result.transport.on_try_write_object = [&](MockTransport&, const MockTransport::ObjectWriteEvent& event) {
+                const bool fetch_write = event.bytes.size() >= header.size() &&
+                                         std::equal(header.begin(), header.end(), event.bytes.begin());
+                return ObjectWriteResult{fetch_write ? ObjectWriteDisposition::kWouldBlock
+                                                     : ObjectWriteDisposition::kAccepted,
+                                         {}};
+            };
+            std::optional<std::uint64_t> data_stream;
+            std::ptrdiff_t attempts_at_cancel = 0;
+            run(result, FetchRetention{.groups = 2}, {{5, standalone_fetch(3, {2, 0, 3, 0})}}, 4, 4,
+                [&](std::size_t polls) {
+                    if (polls != 50) return;
+                    data_stream = std::get<0>(fetch_stream(result.transport, 3));
+                    if (data_stream) {
+                        result.transport.peer_stopped_media_streams.insert(stop_data_stream ? *data_stream : 5);
+                    }
+                    attempts_at_cancel = fetch_attempts();
+                });
+            const std::string label = stop_data_stream ? "data stream" : "request stream";
+            ok &= expect(result.status.ok && data_stream && attempts_at_cancel > 0 &&
+                             was_reset(result.transport, data_stream, 0x1) && was_reset(result.transport, 5, 0x1),
+                         "STOP_SENDING on the FETCH " + label + " resets the request and data streams");
+            ok &= expect(fetch_attempts() == attempts_at_cancel,
+                         "STOP_SENDING on the FETCH " + label + " ends the writes of the FETCH");
+        }
+    }
+    {
         // Draft 18 standalone FETCH of the catalog (section 10.12.1), as a relay
         // whose cached catalog expired sends it. The catalog object is moved to
         // {2, 0}, so a range can end before it. End is the last Object plus 1,

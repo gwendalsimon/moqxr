@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "openmoq/publisher/fetch_retention.h"
@@ -34,12 +35,16 @@ struct RetainedLocation {
 // The recent media Objects of a publisher session, per track, within the
 // window that FetchRetention sets. Whole Groups enter and leave it: a Group
 // is served only if the window holds every Object of it that was sent so
-// far, so a FETCH never sees a Group with a hole.
+// far, so a FETCH never sees a Group with a hole. A track's kept Groups are
+// also contiguous: a Group that cannot be served takes every older Group of
+// its track with it, since a FETCH that leaves a Group out tells the
+// subscriber that its Objects do not exist (draft 18 section 10.12.3).
 //
 // - Groups: the Group being published plus the last `groups` complete ones.
 // - Duration: the Group being published plus every Group that completed (the
 //   track's next Group started) less than `duration` ago.
-// - Bytes: the payloads of all tracks stay within `max_bytes`. A new Object
+// - Bytes: the payloads of all tracks stay within `max_bytes` (payload only;
+//   each kept Object also costs about 100 bytes of bookkeeping). A new Object
 //   that would exceed it evicts Groups across tracks, oldest first by the
 //   time their first Object was kept. An Object larger than `max_bytes` on
 //   its own is not kept, and neither is the rest of its Group.
@@ -56,10 +61,14 @@ public:
     // Records an Object written to its subgroup stream, after expire(now). A
     // track's Groups come in increasing Group ID order; an Object of an older
     // Group than the track's current one, or a second Object with the same ID,
-    // is not kept.
+    // is not kept. Neither is a Group whose first Object seen is not Object 0.
     void retain(const std::string& track,
-                const RetainedObject& object,
+                RetainedObject object,
                 Clock::time_point now);
+    // Records that an Object of `group` was not sent (skipped or dropped):
+    // the Group can no longer be served, so neither it nor the rest of it is
+    // kept.
+    void abandon_group(const std::string& track, std::uint64_t group, Clock::time_point now);
     // Evicts the Groups that the duration no longer covers. Call it as time
     // passes even when no Object arrives.
     void expire(Clock::time_point now);
@@ -97,6 +106,11 @@ private:
         bool has_current = false;
     };
 
+    // Evicts the track's Groups up to and including `group`, and keeps no
+    // more Objects of `group`.
+    void drop_through(Track& track, std::uint64_t group);
+    // Makes `group` the track's current Group when it is newer.
+    void advance(Track& track, std::uint64_t group, Clock::time_point now);
     void evict_group(Track& track, std::map<std::uint64_t, Group>::iterator group);
     // Evicts the oldest Group across tracks; false when nothing is left.
     bool evict_oldest();
@@ -105,5 +119,30 @@ private:
     std::map<std::string, Track> tracks_;
     std::size_t bytes_ = 0;
 };
+
+// The Objects that answer a media FETCH, in the order to send them (possibly
+// none), and the End Location for FETCH_OK.
+struct MediaFetchRange {
+    std::vector<RetainedLocation> objects;
+    RetainedLocation end;
+};
+
+// A FETCH that the window cannot answer: REQUEST_ERROR code and reason.
+struct MediaFetchRefusal {
+    std::uint64_t code = 0;
+    std::string reason;
+};
+
+// Resolves a FETCH of `track` from `start` to `end` (exclusive, except that
+// an End Object of 0 covers the whole End Group; draft 18 section 10.12).
+// INVALID_RANGE when nothing is kept, when the range is empty or inverted,
+// or when it starts past the largest kept Object or before the oldest one.
+// The End is the requested one, unless it extends past the largest kept
+// Object, where it is clamped to that Object plus 1 (section 10.12.3).
+std::variant<MediaFetchRange, MediaFetchRefusal> resolve_media_fetch(const FetchRetentionWindow& window,
+                                                                     const std::string& track,
+                                                                     RetainedLocation start,
+                                                                     RetainedLocation end,
+                                                                     bool descending);
 
 }  // namespace openmoq::publisher::transport
