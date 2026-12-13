@@ -780,6 +780,55 @@ int main() {
     ok &= expect(build_usage("prog").find("[--video-alt-group <N>]") != std::string::npos,
                  "expected usage to list --video-alt-group");
 
+    // --fetch-retention-groups / --fetch-retention-ms: off by default, one or
+    // the other, LL-DASH ingest on draft 18 only.
+    {
+        const CliOptions options = parse({"openmoq-publisher", "--input", "sample.mp4"});
+        ok &= expect(!options.fetch_retention.enabled(), "expected fetch retention to be off by default");
+        ok &= expect(options.fetch_retention.max_bytes == openmoq::publisher::kDefaultFetchRetentionMaxBytes,
+                     "expected the default fetch retention byte bound");
+    }
+    {
+        const CliOptions options =
+            parse({"openmoq-publisher", "--live-source", "dash", "--dash-listen", "127.0.0.1:8080",
+                   "--endpoint", "localhost:4443", "--draft", "18", "--fetch-retention-groups", "2"});
+        ok &= expect(options.fetch_retention.groups == 2 && options.fetch_retention.duration.count() == 0,
+                     "expected --fetch-retention-groups 2 to keep two Groups");
+    }
+    {
+        const CliOptions options =
+            parse({"openmoq-publisher", "--live-source", "dash", "--dash-listen", "127.0.0.1:8080",
+                   "--endpoint", "localhost:4443", "--draft", "18", "--fetch-retention-ms", "2000"});
+        ok &= expect(options.fetch_retention.duration == std::chrono::milliseconds(2000) &&
+                         options.fetch_retention.groups == 0,
+                     "expected --fetch-retention-ms 2000 to keep two seconds");
+    }
+    ok &= parse_throws({"openmoq-publisher", "--live-source", "dash", "--dash-listen", "127.0.0.1:8080",
+                        "--endpoint", "localhost:4443", "--draft", "18", "--fetch-retention-groups", "2",
+                        "--fetch-retention-ms", "2000"},
+                       "cannot be combined", "expected the two fetch retention options to exclude each other");
+    ok &= parse_throws({"openmoq-publisher", "--live-source", "dash", "--dash-listen", "127.0.0.1:8080",
+                        "--endpoint", "localhost:4443", "--draft", "18", "--fetch-retention-groups", "0"},
+                       "--fetch-retention-groups must be greater than zero",
+                       "expected --fetch-retention-groups 0 to be rejected");
+    ok &= parse_throws({"openmoq-publisher", "--live-source", "dash", "--dash-listen", "127.0.0.1:8080",
+                        "--endpoint", "localhost:4443", "--draft", "18", "--fetch-retention-ms", "-5"},
+                       "--fetch-retention-ms must be greater than zero",
+                       "expected a negative --fetch-retention-ms to be rejected");
+    ok &= parse_throws({"openmoq-publisher", "--live-source", "dash", "--dash-listen", "127.0.0.1:8080",
+                        "--endpoint", "localhost:4443", "--draft", "18", "--fetch-retention-ms", "2s"},
+                       "--fetch-retention-ms must be a valid integer",
+                       "expected a non-numeric --fetch-retention-ms to be rejected");
+    ok &= parse_throws({"openmoq-publisher", "--input", "-", "--endpoint", "localhost:4443", "--draft", "18",
+                        "--fetch-retention-groups", "2"},
+                       "require --live-source dash", "expected fetch retention to be rejected for stdin input");
+    ok &= parse_throws({"openmoq-publisher", "--live-source", "dash", "--dash-listen", "127.0.0.1:8080",
+                        "--endpoint", "localhost:4443", "--fetch-retention-groups", "2"},
+                       "require --draft 18", "expected fetch retention to be rejected on the default draft");
+    ok &= expect(build_usage("prog").find("[--fetch-retention-groups <N> | --fetch-retention-ms <ms>]") !=
+                     std::string::npos,
+                 "expected usage to list the fetch retention options");
+
     // --audio-group-frames (LOC only).
     {
         const CliOptions options = parse({"openmoq-publisher", "--input", "sample.mp4", "--packaging", "loc"});

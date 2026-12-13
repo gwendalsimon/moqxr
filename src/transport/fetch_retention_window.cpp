@@ -1,0 +1,214 @@
+#include "openmoq/publisher/transport/fetch_retention_window.h"
+
+#include <algorithm>
+#include <utility>
+
+namespace {
+
+// The largest Group or Object ID the window keeps: one less than the largest
+// varint (2^62 - 1), so that a FETCH_OK End of ID + 1 can still be encoded.
+constexpr std::uint64_t kMaxRetainedId = (std::uint64_t{1} << 62) - 2;
+
+}  // namespace
+
+namespace openmoq::publisher::transport {
+
+FetchRetentionWindow::FetchRetentionWindow(FetchRetention config) : config_(config) {}
+
+void FetchRetentionWindow::advance(Track& track, std::uint64_t group_id, Clock::time_point now) {
+    if (track.has_current && group_id <= track.current_group) return;
+    // The track moves to a new Group: the one before it is complete.
+    if (track.has_current) {
+        const auto previous = track.groups.find(track.current_group);
+        if (previous != track.groups.end()) previous->second.completed = now;
+    }
+    track.current_group = group_id;
+    track.has_current = true;
+    track.incomplete_group.reset();
+    if (config_.groups != 0) {
+        // Keep `groups` complete Groups besides the new one.
+        while (track.groups.size() > config_.groups) {
+            evict_group(track, track.groups.begin());
+        }
+    }
+}
+
+void FetchRetentionWindow::retain(const std::string& track_name,
+                                  RetainedObject object,
+                                  Clock::time_point now) {
+    if (!enabled()) return;
+    expire(now);
+    Track& track = tracks_[track_name];
+    if (track.has_current && object.group_id < track.current_group) return;
+    if (track.incomplete_group == object.group_id) return;
+    if (object.group_id > kMaxRetainedId) return;
+    advance(track, object.group_id, now);
+    if (object.object_id > kMaxRetainedId) {
+        drop_through(track, object.group_id);
+        return;
+    }
+
+    if (find(track_name, RetainedLocation{object.group_id, object.object_id}) != nullptr) return;
+    // A Group whose first kept Object is not Object 0 was joined in the
+    // middle: the Objects before it were never kept.
+    if (!track.groups.contains(object.group_id) && object.object_id != 0) {
+        drop_through(track, object.group_id);
+        return;
+    }
+    const std::size_t size = object.payload.size();
+    if (size > config_.max_bytes) {
+        drop_through(track, object.group_id);
+        return;
+    }
+    // bytes_ never exceeds max_bytes, so the difference cannot wrap.
+    while (size > config_.max_bytes - bytes_) {
+        if (!evict_oldest()) break;
+    }
+    // The bound may have evicted the Object's own Group, which then has a hole.
+    if (track.incomplete_group == object.group_id) return;
+    auto group = track.groups.find(object.group_id);
+    if (group == track.groups.end()) {
+        Group started;
+        started.started = now;
+        group = track.groups.emplace(object.group_id, std::move(started)).first;
+    }
+    group->second.objects.emplace(object.object_id, std::move(object));
+    group->second.bytes += size;
+    bytes_ += size;
+}
+
+void FetchRetentionWindow::drop_through(Track& track, std::uint64_t group_id) {
+    while (!track.groups.empty() && track.groups.begin()->first <= group_id) {
+        evict_group(track, track.groups.begin());
+    }
+    track.incomplete_group = group_id;
+}
+
+void FetchRetentionWindow::expire(Clock::time_point now) {
+    if (config_.duration.count() == 0) return;
+    for (auto& [name, track] : tracks_) {
+        while (!track.groups.empty()) {
+            const auto oldest = track.groups.begin();
+            // In milliseconds, so that a very long duration cannot overflow the
+            // conversion to the clock's units.
+            if (!oldest->second.completed ||
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - *oldest->second.completed) <
+                    config_.duration) {
+                break;
+            }
+            evict_group(track, oldest);
+        }
+    }
+}
+
+void FetchRetentionWindow::drop_track(const std::string& track_name) {
+    const auto track = tracks_.find(track_name);
+    if (track == tracks_.end()) return;
+    for (const auto& [id, group] : track->second.groups) bytes_ -= group.bytes;
+    tracks_.erase(track);
+}
+
+void FetchRetentionWindow::evict_group(Track& track, std::map<std::uint64_t, Group>::iterator group) {
+    bytes_ -= group->second.bytes;
+    // An evicted Group that is still being published loses its next Objects
+    // too, so that it is never served with a hole.
+    if (track.has_current && group->first == track.current_group) track.incomplete_group = group->first;
+    track.groups.erase(group);
+}
+
+bool FetchRetentionWindow::evict_oldest() {
+    Track* oldest_track = nullptr;
+    std::map<std::uint64_t, Group>::iterator oldest_group;
+    for (auto& [name, track] : tracks_) {
+        if (track.groups.empty()) continue;
+        const auto candidate = track.groups.begin();
+        if (oldest_track == nullptr || candidate->second.started < oldest_group->second.started) {
+            oldest_track = &track;
+            oldest_group = candidate;
+        }
+    }
+    if (oldest_track == nullptr) return false;
+    evict_group(*oldest_track, oldest_group);
+    return true;
+}
+
+std::optional<RetainedLocation> FetchRetentionWindow::oldest(const std::string& track_name) const {
+    const auto track = tracks_.find(track_name);
+    if (track == tracks_.end()) return std::nullopt;
+    for (const auto& [group_id, group] : track->second.groups) {
+        if (!group.objects.empty()) return RetainedLocation{group_id, group.objects.begin()->first};
+    }
+    return std::nullopt;
+}
+
+std::optional<RetainedLocation> FetchRetentionWindow::largest(const std::string& track_name) const {
+    const auto track = tracks_.find(track_name);
+    if (track == tracks_.end()) return std::nullopt;
+    for (auto group = track->second.groups.rbegin(); group != track->second.groups.rend(); ++group) {
+        if (!group->second.objects.empty()) {
+            return RetainedLocation{group->first, group->second.objects.rbegin()->first};
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<RetainedLocation> FetchRetentionWindow::locations(const std::string& track_name,
+                                                              RetainedLocation start,
+                                                              RetainedLocation end) const {
+    std::vector<RetainedLocation> selected;
+    const auto track = tracks_.find(track_name);
+    if (track == tracks_.end()) return selected;
+    for (const auto& [group_id, group] : track->second.groups) {
+        if (group_id < start.group_id) continue;
+        if (group_id > end.group_id) break;
+        for (const auto& [object_id, object] : group.objects) {
+            const RetainedLocation at{group_id, object_id};
+            if (at < start) continue;
+            if (end.object_id != 0 && !(at < end)) break;
+            selected.push_back(at);
+        }
+    }
+    return selected;
+}
+
+const RetainedObject* FetchRetentionWindow::find(const std::string& track_name, RetainedLocation at) const {
+    const auto track = tracks_.find(track_name);
+    if (track == tracks_.end()) return nullptr;
+    const auto group = track->second.groups.find(at.group_id);
+    if (group == track->second.groups.end()) return nullptr;
+    const auto object = group->second.objects.find(at.object_id);
+    return object == group->second.objects.end() ? nullptr : &object->second;
+}
+
+std::variant<MediaFetchRange, MediaFetchRefusal> resolve_media_fetch(const FetchRetentionWindow& window,
+                                                                     const std::string& track,
+                                                                     RetainedLocation start,
+                                                                     RetainedLocation end,
+                                                                     bool descending) {
+    constexpr std::uint64_t kInvalidRange = 0x11;
+    const auto largest = window.largest(track);
+    const auto oldest = window.oldest(track);
+    if (!largest || !oldest) return MediaFetchRefusal{kInvalidRange, "no objects retained for the track"};
+    const bool inverted = end.object_id == 0 ? start.group_id > end.group_id : !(start < end);
+    if (inverted) return MediaFetchRefusal{kInvalidRange, "fetch range is empty or inverted"};
+    if (*largest < start) return MediaFetchRefusal{kInvalidRange, "fetch start is past the largest object"};
+    if (start < *oldest) return MediaFetchRefusal{kInvalidRange, "fetch start is outside the retention window"};
+
+    const RetainedLocation past_largest{largest->group_id, largest->object_id + 1};
+    const bool beyond = end.object_id == 0 ? end.group_id >= largest->group_id : past_largest < end;
+    if (beyond) end = past_largest;
+    // Draft 18 section 10.12.3: FETCH_OK carries the requested End unless the
+    // range extends beyond published data. A range without an Object is
+    // answered with an empty response.
+    MediaFetchRange range;
+    range.objects = window.locations(track, start, end);
+    range.end = end;
+    if (descending) {
+        // Groups in descending order; Objects stay ascending within a Group.
+        std::stable_sort(range.objects.begin(), range.objects.end(),
+                         [](const RetainedLocation& a, const RetainedLocation& b) { return a.group_id > b.group_id; });
+    }
+    return range;
+}
+
+}  // namespace openmoq::publisher::transport

@@ -1857,6 +1857,51 @@ int main() {
                      "expected an initial Group ID of 2^62-1 to be accepted");
     }
 
+    // Fetch retention: off by default; one window kind; draft 18 only; and
+    // refused by every publish path other than publish_live_objects().
+    {
+        ok &= expect(!default_config.fetch_retention.enabled(), "expected fetch retention off by default");
+        const auto rejects = [](const PublisherConfig& config) {
+            try {
+                Publisher publisher(config);
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+            return false;
+        };
+        PublisherConfig both;
+        both.draft_version = DraftVersion::kDraft18;
+        both.fetch_retention.groups = 2;
+        both.fetch_retention.duration = std::chrono::milliseconds(2000);
+        ok &= expect(rejects(both), "expected Groups and a duration together to be rejected");
+        PublisherConfig no_bytes;
+        no_bytes.draft_version = DraftVersion::kDraft18;
+        no_bytes.fetch_retention.groups = 2;
+        no_bytes.fetch_retention.max_bytes = 0;
+        ok &= expect(rejects(no_bytes), "expected a zero byte bound to be rejected");
+        PublisherConfig negative;
+        negative.draft_version = DraftVersion::kDraft18;
+        negative.fetch_retention.duration = std::chrono::milliseconds(-1);
+        ok &= expect(rejects(negative), "expected a negative duration to be rejected");
+        PublisherConfig draft22;
+        draft22.fetch_retention.groups = 2;
+        ok &= expect(rejects(draft22), "expected fetch retention on draft 22 to be rejected");
+
+        PublisherConfig usable;
+        usable.draft_version = DraftVersion::kDraft18;
+        usable.fetch_retention.duration = std::chrono::milliseconds(2000);
+        ok &= expect(!rejects(usable), "expected a 2 s window on draft 18 to be accepted");
+        const Publisher publisher(usable);
+        EndpointConfig endpoint;
+        const auto batch = publisher.publish(PreparedPublish{}, endpoint);
+        ok &= expect(!batch.ok && batch.message == "fetch retention applies to publish_live_objects only",
+                     "expected publish() to refuse fetch retention");
+        std::istringstream input;
+        const auto live = publisher.publish_live(input, endpoint);
+        ok &= expect(!live.ok && live.message == "fetch retention applies to publish_live_objects only",
+                     "expected publish_live() to refuse fetch retention");
+    }
+
     // end_broadcast on a publisher that never connected reports failure
     // rather than throwing, matching how disconnect() behaves.
     Publisher idle_publisher;
