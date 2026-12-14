@@ -71,6 +71,10 @@ public:
     void expire(Clock::time_point now);
     // Forgets a track, for example once it has ended.
     void drop_track(const std::string& track);
+    // The source lost an Object of the track before {group, object}: every
+    // Group that can hold it is evicted, and the rest of the Group in
+    // progress is not kept.
+    void lost_before(const std::string& track, std::uint64_t group, std::uint64_t object);
 
     // The first Object of the oldest kept Group, and the last Object kept.
     std::optional<RetainedLocation> oldest(const std::string& track) const;

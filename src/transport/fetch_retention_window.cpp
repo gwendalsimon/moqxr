@@ -110,6 +110,14 @@ void FetchRetentionWindow::expire(Clock::time_point now) {
     }
 }
 
+void FetchRetentionWindow::lost_before(const std::string& track_name, std::uint64_t group, std::uint64_t object) {
+    if (!enabled()) return;
+    const auto track = tracks_.find(track_name);
+    if (track == tracks_.end()) return;
+    // Before Object 0 of a Group, the lost Object belongs to an earlier one.
+    drop_through(track->second, object == 0 && group > 0 ? group - 1 : group);
+}
+
 void FetchRetentionWindow::drop_track(const std::string& track_name) {
     const auto track = tracks_.find(track_name);
     if (track == tracks_.end()) return;

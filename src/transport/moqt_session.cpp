@@ -14255,6 +14255,10 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
         // or not it goes out live: a relay that lost one, or a subscriber
         // that joins late, fetches it from here.
         if (fetch_window.enabled()) {
+            if (next->follows_loss) {
+                fetch_window.lost_before(next->track_name, static_cast<std::uint64_t>(next->group_id),
+                                         static_cast<std::uint64_t>(next->object_id));
+            }
             fetch_window.retain(next->track_name,
                                 RetainedObject{
                                     .group_id = static_cast<std::uint64_t>(next->group_id),

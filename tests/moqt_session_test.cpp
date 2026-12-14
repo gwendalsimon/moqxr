@@ -4786,6 +4786,19 @@ int main() {
             static_cast<void>(bytes);
             static_cast<void>(fin);
         }
+        // The source lost an Object before {3,1}: Group 3 may lack it, so it
+        // is not served, nor the Groups before it.
+        {
+            Run result;
+            run(result, FetchRetention{.groups = 2},
+                {{5, standalone_fetch(3, {2, 0, 3, 0})}, {9, standalone_fetch(5, {3, 0, 3, 0})}}, 4, 4, {},
+                std::nullopt, [](LiveObject& object) {
+                    object.follows_loss = object.group_id == 3 && object.object_id == 1;
+                });
+            ok &= expect(result.status.ok && error_on(result.transport, 5) == std::optional<std::uint64_t>(0x11) &&
+                             error_on(result.transport, 9) == std::optional<std::uint64_t>(0x11),
+                         "an Object that follows a loss keeps its Group and the older ones from FETCH");
+        }
         // Window 0 behaves as v0.4.28: the media FETCHes get v0.4.28's exact
         // REQUEST_ERRORs, and apart from those the session writes, opens, and
         // admits exactly what it does in the same run without the FETCHes.
