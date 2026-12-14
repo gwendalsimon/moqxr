@@ -4511,8 +4511,18 @@ int main() {
             ok &= expect(error_on(transport, 13) == std::optional<std::uint64_t>(0x11),
                          "beyond Largest: FETCH from {5,0} gets INVALID_RANGE");
             ok &= expect(fetch_ok_on(transport, 17, 3, 3), "an End past Largest is clamped to {3,3} in FETCH_OK");
-            ok &= expect(request_finished(transport, 5),
-                         "the request stream ends with a FIN once the FETCH stream is complete");
+            const auto last_fin_at = [&](std::optional<std::uint64_t> on, bool empty) {
+                std::optional<std::size_t> at;
+                for (std::size_t i = 0; i < transport.writes.size(); ++i) {
+                    const auto& write = transport.writes[i];
+                    if (on && write.stream_id == *on && write.fin && write.bytes.empty() == empty) at = i;
+                }
+                return at;
+            };
+            const auto data_fin = last_fin_at(stream, false);
+            const auto request_fin = last_fin_at(5, true);
+            ok &= expect(request_finished(transport, 5) && data_fin && request_fin && *data_fin < *request_fin,
+                         "the request stream ends with a FIN after the FETCH stream's last write");
             const auto [group_stream, group_bytes, group_fin, group_lowest] = fetch_stream(transport, 11);
             static_cast<void>(group_lowest);
             ok &= expect(fetch_ok_on(transport, 21, 2, 0) && group_stream && group_fin &&
@@ -4572,12 +4582,15 @@ int main() {
             // it and resets its subgroup. The window still holds Groups 2 and
             // 3 whole, and a FETCH serves {2,1}.
             Run result;
+            const auto is_object_2_1 = [](const std::vector<std::uint8_t>& bytes) {
+                return bytes.size() >= 2 && bytes[bytes.size() - 2] == 'c' && bytes.back() == '1';
+            };
+            std::size_t blocked_2_1 = 0;
             result.transport.on_try_write_object = [&](MockTransport&, const MockTransport::ObjectWriteEvent& event) {
                 const bool fetch_write = event.options.transport_priority == 255;
-                const bool object_2_1 = event.bytes.size() >= 2 && event.bytes[event.bytes.size() - 2] == 'c' &&
-                                        event.bytes.back() == '1';
-                return ObjectWriteResult{!fetch_write && object_2_1 ? ObjectWriteDisposition::kWouldBlock
-                                                                    : ObjectWriteDisposition::kAccepted,
+                const bool block = !fetch_write && is_object_2_1(event.bytes);
+                if (block) ++blocked_2_1;
+                return ObjectWriteResult{block ? ObjectWriteDisposition::kWouldBlock : ObjectWriteDisposition::kAccepted,
                                          {}};
             };
             run(result, FetchRetention{.groups = 2}, {{5, standalone_fetch(3, {2, 0, 3, 0})}}, 4, 4, {},
@@ -4590,6 +4603,12 @@ int main() {
             ok &= expect(result.status.ok && fetch_ok_on(result.transport, 5, 3, 3) && stream && fin &&
                              bytes == expected_stream(3, {{2, 0}, {2, 1}, {2, 2}, {3, 0}, {3, 1}, {3, 2}}),
                          "budget skip: the window survives it and FETCH serves the skipped Object {2,1}");
+            ok &= expect(blocked_2_1 > 0 &&
+                             std::none_of(result.transport.writes.begin(), result.transport.writes.end(),
+                                          [&](const auto& write) {
+                                              return write.stream_id != stream && is_object_2_1(write.bytes);
+                                          }),
+                         "budget skip: the live {2,1} met backpressure and was never accepted");
         }
         {
             // The same Joining FETCH on a subscription in Forward State 0 gets
@@ -4605,8 +4624,23 @@ int main() {
                     transport.keep_open_streams.insert(25);
                 }
             });
-            ok &= expect(result.status.ok && error_on(result.transport, 25) == std::optional<std::uint64_t>(0x11),
-                         "Joining FETCH on a subscription in Forward State 0 gets INVALID_RANGE");
+            std::string reason;
+            for (const auto& write : result.transport.writes) {
+                openmoq::publisher::transport::RequestError error;
+                if (write.stream_id == 25 &&
+                    openmoq::publisher::transport::decode_request_error(write.bytes, draft, error)) {
+                    reason = error.reason;
+                }
+            }
+            const bool subscribe_ok = std::any_of(result.transport.writes.begin(), result.transport.writes.end(),
+                                                  [](const auto& write) {
+                                                      return write.stream_id == 21 &&
+                                                             message_type(write.bytes) == std::optional<std::uint64_t>(0x04);
+                                                  });
+            ok &= expect(result.status.ok && subscribe_ok &&
+                             error_on(result.transport, 25) == std::optional<std::uint64_t>(0x11) &&
+                             reason == "joining subscription does not forward",
+                         "Joining FETCH on a subscription in Forward State 0 gets INVALID_RANGE for that reason");
         }
         {
             // Window 0, the default: a media FETCH is declined as before.
