@@ -280,6 +280,9 @@ struct MockTransport final : PublisherTransport {
         if (state_ == ConnectionState::kClosed) {
             return TransportStatus::failure("transport closed");
         }
+        if (fin && failing_fin_streams.contains(stream_id)) {
+            return TransportStatus::failure("stream FIN refused");
+        }
         writes.push_back({
             .stream_id = stream_id,
             .bytes = std::vector<std::uint8_t>(bytes.begin(), bytes.end()),
@@ -436,6 +439,7 @@ struct MockTransport final : PublisherTransport {
     std::function<void()> on_media_stream_expiry_events;
     std::vector<std::uint64_t> acknowledged_peer_stopped_media_streams;
     std::set<std::uint64_t> failing_reset_streams;
+    std::set<std::uint64_t> failing_fin_streams;
     // RESET_STREAM codes received from the peer, by stream.
     std::map<std::uint64_t, std::uint64_t> peer_reset_errors;
     std::map<std::uint64_t, std::vector<std::vector<std::uint8_t>>> reads;
@@ -4394,7 +4398,9 @@ int main() {
                              std::function<void(std::size_t)> on_poll = {},
                              // The relay's SUBSCRIBE on stream 1 before any Object: a
                              // plain one by default, none when empty.
-                             std::optional<std::vector<std::uint8_t>> first_subscribe = std::nullopt) {
+                             std::optional<std::vector<std::uint8_t>> first_subscribe = std::nullopt,
+                             // Changes an Object before the source returns it.
+                             std::function<void(LiveObject&)> edit_object = {}) {
             MockTransport& transport = result.transport;
             transport.reads[3].push_back(encode_server_setup_message({.draft = draft, .max_request_id = 100}));
             transport.reads[0].push_back(encode_publish_namespace_ok_message(draft, 0));
@@ -4422,7 +4428,9 @@ int main() {
                     }
                     if (produced < limit) {
                         const std::size_t index = produced++;
-                        return media_object(index / 3, index % 3);
+                        LiveObject object = media_object(index / 3, index % 3);
+                        if (edit_object) edit_object(object);
+                        return object;
                     }
                     return std::nullopt;
                 },
@@ -4711,6 +4719,72 @@ int main() {
                          "STOP_SENDING on the FETCH " + label + " resets the request and data streams");
             ok &= expect(fetch_attempts() == attempts_at_cancel,
                          "STOP_SENDING on the FETCH " + label + " ends the writes of the FETCH");
+        }
+        // A retained Object that cannot be encoded (a duplicate property ID)
+        // ends that FETCH with a reset of both streams; the publish goes on.
+        {
+            Run result;
+            run(result, FetchRetention{.groups = 2}, {{5, standalone_fetch(3, {2, 0, 3, 0})}}, 4, 4, {},
+                std::vector<std::uint8_t>{}, [](LiveObject& object) {
+                    if (object.group_id == 2 && object.object_id == 1) {
+                        object.properties = {ObjectProperty{.id = 2, .value = std::uint64_t{1}},
+                                             ObjectProperty{.id = 2, .value = std::uint64_t{2}}};
+                    }
+                });
+            const auto [stream, bytes, fin, lowest] = fetch_stream(result.transport, 3);
+            static_cast<void>(bytes);
+            static_cast<void>(lowest);
+            ok &= expect(result.status.ok && stream && !fin && was_reset(result.transport, stream, 0x0) &&
+                             was_reset(result.transport, 5, 0x1),
+                         "an Object FETCH cannot encode resets both FETCH streams and the publish goes on");
+        }
+        // The transport refuses a FETCH Object outright (over its admission
+        // budget): the data stream is reset too, not left open.
+        {
+            Run result;
+            result.transport.on_try_write_object = [&](MockTransport&, const MockTransport::ObjectWriteEvent& event) {
+                const bool refuse = event.options.transport_priority == 255 && event.bytes.size() >= 2 &&
+                                    event.bytes[event.bytes.size() - 2] == 'c' && event.bytes.back() == '1';
+                return ObjectWriteResult{refuse ? ObjectWriteDisposition::kFailed : ObjectWriteDisposition::kAccepted,
+                                         {}};
+            };
+            run(result, FetchRetention{.groups = 2}, {{5, standalone_fetch(3, {2, 0, 3, 0})}});
+            const auto [stream, bytes, fin, lowest] = fetch_stream(result.transport, 3);
+            static_cast<void>(bytes);
+            static_cast<void>(lowest);
+            ok &= expect(result.status.ok && stream && was_reset(result.transport, stream, 0x0) &&
+                             was_reset(result.transport, 5, 0x1),
+                         "a refused FETCH Object resets the data stream and the request stream");
+        }
+        // The request stream refuses its FIN after a complete response: it
+        // is reset instead.
+        {
+            Run result;
+            result.transport.failing_fin_streams.insert(5);
+            run(result, FetchRetention{.groups = 2}, {{5, standalone_fetch(3, {2, 0, 3, 0})}});
+            const auto [stream, bytes, fin, lowest] = fetch_stream(result.transport, 3);
+            static_cast<void>(bytes);
+            static_cast<void>(lowest);
+            ok &= expect(result.status.ok && stream && fin && was_reset(result.transport, 5, 0x1),
+                         "a refused request-stream FIN after a complete FETCH resets the request stream");
+        }
+        // The FETCH and its STOP_SENDING arrive together: the FETCH is
+        // accepted, then cancelled before any of it goes out.
+        {
+            Run result;
+            run(result, FetchRetention{.groups = 2}, {{5, standalone_fetch(3, {2, 0, 3, 0})}}, 4, 4,
+                [&](std::size_t polls) {
+                    if (polls == 13) result.transport.peer_stopped_media_streams.insert(5);
+                });
+            const auto [stream, bytes, fin, lowest] = fetch_stream(result.transport, 3);
+            static_cast<void>(lowest);
+            ok &= expect(result.status.ok && fetch_ok_on(result.transport, 5, 3, 3) && !stream &&
+                             was_reset(result.transport, 5, 0x1) &&
+                             std::any_of(result.transport.reset_calls.begin(), result.transport.reset_calls.end(),
+                                         [](const auto& call) { return call.first != 5 && call.second == 0x1; }),
+                         "a FETCH stopped on arrival is reset on both streams before any Object goes out");
+            static_cast<void>(bytes);
+            static_cast<void>(fin);
         }
         // Window 0 behaves as v0.4.28: the media FETCHes get v0.4.28's exact
         // REQUEST_ERRORs, and apart from those the session writes, opens, and

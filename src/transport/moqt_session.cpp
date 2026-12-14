@@ -13132,6 +13132,7 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
     // with UNKNOWN_OBJECT_STATUS (draft 18 section 10.12.3); a stream the
     // subscriber stopped is dropped.
     const auto pump_media_fetches = [&]() {
+        constexpr std::uint64_t kInternalError = 0x0;
         constexpr std::uint64_t kUnknownObjectStatus = 0x6;
         constexpr std::uint8_t kFetchTransportPriority = 255;
         bool wrote = false;
@@ -13158,10 +13159,22 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
                     break;
                 }
                 std::vector<std::uint8_t> bytes = writer->pending;
-                const std::vector<std::uint8_t> encoded =
-                    encode_fetch_object(draft_version, at.group_id, at.object_id, object->publisher_priority,
-                                        object->payload, writer->prior, object->subgroup_id, object->properties);
-                bytes.insert(bytes.end(), encoded.begin(), encoded.end());
+                try {
+                    const std::vector<std::uint8_t> encoded =
+                        encode_fetch_object(draft_version, at.group_id, at.object_id, object->publisher_priority,
+                                            object->payload, writer->prior, object->subgroup_id, object->properties);
+                    bytes.insert(bytes.end(), encoded.begin(), encoded.end());
+                } catch (const std::exception& error) {
+                    // The window keeps Objects before any live check, so one
+                    // can fail to encode (a duplicate property ID): it ends
+                    // this FETCH only, as on the live path.
+                    std::cerr << "[moqt-session] live: media FETCH Object not encodable track=" << writer->track
+                              << ": " << error.what() << '\n';
+                    static_cast<void>(transport_.reset_stream(writer->data_stream_id, kInternalError));
+                    finished = true;
+                    failed = true;
+                    break;
+                }
                 const auto queue = transport_.media_queue_state();
                 const bool room = queue ? queue->queued_bytes == 0 ||
                                               queue->queued_bytes + bytes.size() <= queue->capacity / 4
@@ -13174,6 +13187,9 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
                     transport_.try_write_object(writer->data_stream_id, bytes, last, options);
                 if (result.disposition == ObjectWriteDisposition::kWouldBlock) break;
                 if (result.disposition == ObjectWriteDisposition::kFailed) {
+                    // The transport refused the Object without closing the
+                    // stream (an Object over its admission budget).
+                    static_cast<void>(transport_.reset_stream(writer->data_stream_id, kInternalError));
                     finished = true;
                     failed = true;
                     break;
@@ -13187,8 +13203,9 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
             if (finished) {
                 // The data stream is done: close the request stream too, with a
                 // FIN after a complete response, else with a reset.
-                static_cast<void>(failed ? transport_.reset_stream(writer->request_stream_id, kCancelledErrorCode)
-                                         : transport_.write_stream(writer->request_stream_id, {}, true));
+                if (failed || !transport_.write_stream(writer->request_stream_id, {}, true).ok) {
+                    static_cast<void>(transport_.reset_stream(writer->request_stream_id, kCancelledErrorCode));
+                }
             }
             writer = finished ? media_fetches.erase(writer) : std::next(writer);
         }
@@ -14051,6 +14068,9 @@ TransportStatus MoqtSession::publish_live_objects(const openmoq::publisher::Live
         }
         if (fetch_window.enabled()) {
             fetch_window.expire(now_function_());
+            // A FETCH accepted above may already be cancelled: its
+            // STOP_SENDING can arrive with it.
+            cancel_stopped_media_fetches();
             pump_media_fetches();
         }
         counters_->set_active_subscriptions(active_subscriptions.size());
