@@ -113,6 +113,25 @@ int main() {
         ok &= expect(same(window.largest("video"), 1, 0), "bytes: the next Group is kept");
     }
 
+    // An Object of an older Group after the next Group started: the older
+    // Group was kept without it, so it goes with every older one, and the
+    // current Group stays.
+    {
+        FetchRetentionWindow window(FetchRetention{.groups = 4});
+        window.retain("video", object(0, 0, 10), t0);
+        window.retain("video", object(1, 0, 10), t0);
+        window.retain("video", object(2, 0, 10), t0);
+        window.retain("video", object(1, 0, 10), t0);
+        ok &= expect(window.find("video", {0, 0}) != nullptr && window.find("video", {1, 0}) != nullptr,
+                     "older Group: an Object the window already holds changes nothing");
+        window.retain("video", object(1, 1, 10), t0);
+        ok &= expect(window.find("video", {0, 0}) == nullptr && window.find("video", {1, 0}) == nullptr,
+                     "older Group: a late Object evicts its Group and the older ones");
+        window.retain("video", object(2, 1, 10), t0);
+        ok &= expect(same(window.oldest("video"), 2, 0) && same(window.largest("video"), 2, 1),
+                     "older Group: the current Group is still kept");
+    }
+
     // An Object larger than max_bytes alone: neither it nor the rest of its
     // Group is kept.
     {

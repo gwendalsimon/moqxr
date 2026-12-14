@@ -39,7 +39,16 @@ void FetchRetentionWindow::retain(const std::string& track_name,
     if (!enabled()) return;
     expire(now);
     Track& track = tracks_[track_name];
-    if (track.has_current && object.group_id < track.current_group) return;
+    if (track.has_current && object.group_id < track.current_group) {
+        // An Object of an older Group that the window does not hold: that
+        // Group was kept without it, so it goes, with every older one. The
+        // marker of the current Group stays.
+        if (find(track_name, RetainedLocation{object.group_id, object.object_id}) != nullptr) return;
+        while (!track.groups.empty() && track.groups.begin()->first <= object.group_id) {
+            evict_group(track, track.groups.begin());
+        }
+        return;
+    }
     if (track.incomplete_group == object.group_id) return;
     if (object.group_id > kMaxRetainedId) return;
     advance(track, object.group_id, now);

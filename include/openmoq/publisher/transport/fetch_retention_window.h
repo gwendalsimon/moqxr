@@ -59,9 +59,10 @@ public:
     bool enabled() const { return config_.enabled(); }
 
     // Records an Object written to its subgroup stream, after expire(now). A
-    // track's Groups come in increasing Group ID order; an Object of an older
-    // Group than the track's current one, or a second Object with the same ID,
-    // is not kept. Neither is a Group whose first Object seen is not Object 0.
+    // track's Groups come in increasing Group ID order: an Object of an older
+    // Group than the track's current one evicts that Group and the older
+    // ones, which were kept without it. A second Object with the same ID is
+    // not kept, and neither is a Group whose first Object seen is not Object 0.
     void retain(const std::string& track,
                 RetainedObject object,
                 Clock::time_point now);
